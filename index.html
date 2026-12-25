@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Drive Recorder</title>
+<script src="https://accounts.google.com/gsi/client" async></script>
+<style>
+*{box-sizing:border-box;margin:0}
+body{background:#000;color:#fff;font:16px system-ui,sans-serif;min-height:100dvh;display:flex;flex-direction:column}
+video{flex:1;width:100%;min-height:0;height:45dvh;object-fit:cover;background:#16202a}
+main{padding:14px;display:grid;gap:10px}
+#status{font-size:1.15rem}
+.rec #status::before{content:"● ";color:#ff4d4d}
+button,input,select{font:inherit;padding:14px;border-radius:8px;border:1px solid #567;background:#16202a;color:#fff;width:100%}
+#go{background:#ffc400;color:#000;font-weight:700;font-size:1.3rem;border:0}
+small{color:#9ab}
+</style>
+</head>
+<body>
+<video id="view" muted playsinline autoplay></video>
+<main>
+  <div id="status" role="status">Ready</div>
+  <small id="info"></small>
+  <input id="cid" placeholder="Google OAuth client ID (enter once)">
+  <select id="rate" aria-label="Video quality">
+    <option value="1000000">Data saver, about 0.45 GB per hour</option>
+    <option value="2500000">Clearer, about 1.1 GB per hour</option>
+  </select>
+  <button id="go">Start recording</button>
+  <button id="login" hidden>Sign in again to resume uploads</button>
+</main>
+<script>
+const KEEP_MS = 48*3600*1000, CLIP_MS = 60000, MAX_QUEUE = 120;
+const $ = id => document.getElementById(id);
+let token, expires = 0, client, folder, stream, rec, db, on = false, busy = false, lock;
+
+$('cid').value = localStorage.cid || '';
+$('rate').value = localStorage.rate || '1000000';
+const say = t => $('status').textContent = t;
+
+// Local queue, so clips survive bad network
+const open = () => new Promise((ok, no) => {
+  const r = indexedDB.open('dashcam', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('q', {autoIncrement:true});
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+});
+const tx = (mode, fn) => new Promise((ok, no) => {
+  const t = db.transaction('q', mode), r = fn(t.objectStore('q'));
+  t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => no(t.error);
+});
+
+function signIn() {
+  return new Promise((ok, no) => {
+    client = google.accounts.oauth2.initTokenClient({
+      client_id: localStorage.cid,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+      callback: r => {
+        if (r.error) return no(new Error(r.error));
+        token = r.access_token; expires = Date.now() + (r.expires_in - 300)*1000;
+        $('login').hidden = true; ok();
+      },
+      error_callback: e => { $('login').hidden = false; no(new Error(e.type)); }
+    });
+    client.requestAccessToken({prompt: ''});
+  });
+}
+
+async function api(url, opt = {}) {
+  const r = await fetch(url, {...opt, headers:{...opt.headers, Authorization:'Bearer ' + token}});
+  if (r.status === 401) { expires = 0; $('login').hidden = false; }
+  if (!r.ok) throw new Error('Drive error ' + r.status);
+  return r;
+}
+const FILES = 'https://www.googleapis.com/drive/v3/files';
+const find = async q => (await (await api(FILES + '?pageSize=1000&fields=files(id)&q=' + encodeURIComponent(q))).json()).files;
+const create = (url, body) => api(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+
+async function getFolder() {
+  const found = await find("name='CarDashcam' and mimeType='application/vnd.google-apps.folder' and trashed=false");
+  if (found.length) return found[0].id;
+  return (await (await create(FILES, {name:'CarDashcam', mimeType:'application/vnd.google-apps.folder'})).json()).id;
+}
+
+async function upload(clip) {
+  const init = await create('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
+    name: 'drive-' + new Date(clip.time).toISOString().replace(/[:.]/g,'-') + '.webm',
+    parents: [folder], createdTime: new Date(clip.time).toISOString()
+  });
+  await api(init.headers.get('Location'), {method:'PUT', body:clip.blob});
+}
+
+async function drain() {
+  if (busy || Date.now() > expires || !navigator.onLine) return;
+  busy = true;
+  try {
+    folder = folder || await getFolder();
+    let keys;
+    while ((keys = await tx('readonly', s => s.getAllKeys())).length) {
+      await upload(await tx('readonly', s => s.get(keys[0])));
+      await tx('readwrite', s => s.delete(keys[0]));
+      $('info').textContent = (keys.length - 1) + ' clips waiting to upload';
+    }
+  } catch (e) { $('info').textContent = e.message + '. Will retry.'; }
+  busy = false;
+}
+
+// Permanently deletes this app's clips older than 48 hours (skips Trash)
+async function cleanup() {
+  if (Date.now() > expires || !folder) return;
+  const cutoff = new Date(Date.now() - KEEP_MS).toISOString();
+  for (const f of await find(`'${folder}' in parents and createdTime < '${cutoff}' and trashed=false`))
+    await api(FILES + '/' + f.id, {method:'DELETE'});
+}
+
+function recordClip() {
+  const parts = [], time = Date.now();
+  rec = new MediaRecorder(stream, {mimeType:'video/webm', videoBitsPerSecond:+$('rate').value});
+  rec.ondataavailable = e => parts.push(e.data);
+  rec.onstop = async () => {
+    if (on) recordClip();
+    try {
+      await tx('readwrite', s => s.add({time, blob:new Blob(parts, {type:'video/webm'})}));
+      const keys = await tx('readonly', s => s.getAllKeys());
+      if (keys.length > MAX_QUEUE) await tx('readwrite', s => s.delete(keys[0]));
+    } catch (e) { say('Phone storage is full'); }
+    drain();
+  };
+  rec.start();
+  setTimeout(r => r.state === 'recording' && r.stop(), CLIP_MS, rec);
+}
+
+const keepAwake = async () => { try { lock = await navigator.wakeLock.request('screen'); } catch (e) {} };
+
+async function start() {
+  localStorage.cid = $('cid').value.trim(); localStorage.rate = $('rate').value;
+  if (!localStorage.cid) return say('Enter your client ID first');
+  try {
+    if (navigator.onLine) await signIn().catch(() => say('Not signed in. Saving on phone'));
+    stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment', width:1280, height:720, frameRate:24}, audio:false});
+    $('view').srcObject = stream;
+    db = db || await open();
+    on = true; document.body.className = 'rec';
+    recordClip(); keepAwake();
+    say('Recording'); $('go').textContent = 'Stop recording';
+    $('cid').hidden = $('rate').hidden = true;
+    await drain(); await cleanup();
+  } catch (e) { say('Could not start: ' + e.message); }
+}
+
+function stop() {
+  on = false; rec.stop(); stream.getTracks().forEach(t => setTimeout(() => t.stop(), 500));
+  lock?.release(); document.body.className = '';
+  say('Stopped'); $('go').textContent = 'Start recording'; $('rate').hidden = false;
+}
+
+$('go').onclick = () => on ? stop() : start();
+$('login').onclick = () => signIn().then(drain).catch(e => say(e.message));
+setInterval(() => {
+  if (on && Date.now() > expires && navigator.onLine) signIn().catch(() => {});
+  drain();
+}, 30000);
+setInterval(() => cleanup().catch(() => {}), 3600000);
+document.addEventListener('visibilitychange', () => on && !document.hidden && keepAwake());
+</script>
+</body>
+</html>
