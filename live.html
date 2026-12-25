@@ -7,7 +7,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
 <style>
 body{margin:0;background:#000;color:#fff;font:16px system-ui,sans-serif}
-video{width:100%;height:60dvh;object-fit:contain;background:#16202a}
+video{width:100%;height:40dvh;object-fit:contain;background:#16202a}
 main{padding:14px;display:grid;gap:10px}
 input,button{font:inherit;padding:14px;border-radius:8px;border:0;background:#ffc400;color:#000;font-weight:700}
 [hidden]{display:none}
@@ -15,13 +15,14 @@ input,button{font:inherit;padding:14px;border-radius:8px;border:0;background:#ff
 </head>
 <body>
 <video id="v" muted playsinline autoplay controls></video>
-<audio id="spk" autoplay></audio>
+<video id="spk" playsinline autoplay hidden></video>
 <main>
   <div id="status" role="status">Ready</div>
   <input id="user" placeholder="Relay (TURN) username, needed for mobile data">
   <input id="pass" placeholder="Relay (TURN) password">
   <button id="cam">Use this phone as the camera</button>
-  <button id="talk" hidden>Talk and listen</button>
+  <button id="talk" hidden>Start video call</button>
+  <button id="eye" hidden>Turn my camera off</button>
   <button id="share" hidden>Copy private viewing link</button>
   <button id="reset" hidden>Make a new link (blocks the old one)</button>
 </main>
@@ -54,9 +55,9 @@ function host() {
   peer.on('connection', c => c.on('open', () => {
     call?.close();
     const mine = call = peer.call(c.peer, stream);
-    mine.on('stream', s => { $('spk').srcObject = s; $('spk').play().catch(() => say('Tap the screen to hear the viewer')); });
+    mine.on('stream', s => { $('spk').srcObject = s; $('spk').hidden = false; $('spk').play().catch(() => say('Tap the screen to hear the viewer')); });
     mine.peerConnection.onconnectionstatechange = () => {
-      if (call === mine) say('Viewer ' + mine.peerConnection.connectionState + '. This phone\'s mic is shared with the viewer');
+      if (call === mine) say('Viewer ' + mine.peerConnection.connectionState + '. This phone\'s camera and mic are shared with the viewer');
     };
   }));
   peer.on('disconnected', () => setTimeout(() => !peer.destroyed && peer.reconnect(), 3000));
@@ -99,8 +100,9 @@ function startViewer() {
 }
 $('talk').onclick = async () => {
   if (!mic) {
-    try { mic = await navigator.mediaDevices.getUserMedia({audio:AUDIO}); }
-    catch (e) { return say('Microphone not available: ' + e.message); }
+    try { mic = await navigator.mediaDevices.getUserMedia({audio:AUDIO, video:{facingMode:'user', width:640, height:480, frameRate:15}}); }
+    catch (e) { return say('Camera or microphone not available: ' + e.message); }
+    $('eye').hidden = false;
     $('v').muted = false; $('v').play();
     $('talk').textContent = 'Mute my mic';
     call?.close(); call = null; watch();
@@ -109,6 +111,11 @@ $('talk').onclick = async () => {
     t.enabled = !t.enabled;
     $('talk').textContent = t.enabled ? 'Mute my mic' : 'Unmute my mic';
   }
+};
+$('eye').onclick = () => {
+  const t = mic.getVideoTracks()[0];
+  t.enabled = !t.enabled;
+  $('eye').textContent = t.enabled ? 'Turn my camera off' : 'Turn my camera on';
 };
 if (watchKey) { $('talk').hidden = false; $('cam').hidden = $('user').hidden = $('pass').hidden = true; startViewer(); setInterval(watch, 10000); }
 
