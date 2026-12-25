@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live Camera</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<style>
+body{margin:0;background:#000;color:#fff;font:16px system-ui,sans-serif}
+video{width:100%;height:60dvh;object-fit:contain;background:#16202a}
+main{padding:14px;display:grid;gap:10px}
+button{font:inherit;padding:14px;border-radius:8px;border:0;background:#ffc400;color:#000;font-weight:700}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<video id="v" muted playsinline autoplay controls></video>
+<main>
+  <div id="status" role="status">Ready</div>
+  <button id="cam">Use this phone as the camera</button>
+  <button id="share" hidden>Copy private viewing link</button>
+  <button id="reset" hidden>Make a new link (blocks the old one)</button>
+</main>
+<script>
+const $ = id => document.getElementById(id), say = t => $('status').textContent = t;
+const watchKey = location.hash.slice(1);
+let peer, stream, call;
+
+function newKey() {
+  return 'cam-' + [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2,'0')).join('');
+}
+const link = () => location.origin + location.pathname + '#' + localStorage.camKey;
+const awake = () => navigator.wakeLock?.request('screen').catch(() => {});
+
+function host() {
+  peer = new Peer(localStorage.camKey);
+  peer.on('open', () => say('Camera online. Waiting for viewer'));
+  peer.on('connection', c => c.on('open', () => {
+    call?.close();
+    const mine = call = peer.call(c.peer, stream);
+    mine.peerConnection.onconnectionstatechange = () => {
+      if (call === mine) say('Viewer: ' + mine.peerConnection.connectionState);
+    };
+  }));
+  peer.on('disconnected', () => setTimeout(() => !peer.destroyed && peer.reconnect(), 3000));
+  peer.on('error', e => {
+    say('Connection problem: ' + e.type + '. Retrying');
+    if (peer.destroyed) setTimeout(host, 5000);
+  });
+}
+
+$('cam').onclick = async () => {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment', width:640, height:480, frameRate:15}, audio:false});
+  } catch (e) { return say('Camera not available: ' + e.message); }
+  $('v').srcObject = stream;
+  localStorage.camKey ||= newKey();
+  $('cam').hidden = true; $('share').hidden = $('reset').hidden = false;
+  awake(); host();
+};
+$('share').onclick = () => navigator.clipboard.writeText(link())
+  .then(() => say('Link copied. Keep it private'), () => prompt('Copy this link', link()));
+$('reset').onclick = () => { localStorage.camKey = newKey(); location.reload(); };
+
+function watch() {
+  const state = call?.peerConnection?.connectionState;
+  if (state === 'connected' || state === 'connecting') return;
+  if (peer.destroyed) return startViewer();
+  if (peer.disconnected) return peer.reconnect();
+  if (peer.open) { say('Looking for the camera'); peer.connect(watchKey); }
+}
+function startViewer() {
+  peer = new Peer();
+  peer.on('open', watch);
+  peer.on('call', c => {
+    call = c; c.answer();
+    c.on('stream', s => { $('v').srcObject = s; say('Live'); });
+  });
+  peer.on('error', e => say(e.type === 'peer-unavailable' ? 'Camera is offline. Retrying' : 'Connection problem: ' + e.type));
+}
+if (watchKey) { $('cam').hidden = true; startViewer(); setInterval(watch, 10000); }
+
+addEventListener('hashchange', () => location.reload());
+document.addEventListener('visibilitychange', () => !document.hidden && stream && awake());
+</script>
+</body>
+</html>
